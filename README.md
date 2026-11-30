@@ -1,5 +1,10 @@
 # BastionAuth
 
+[![Architecture & Case Study](https://img.shields.io/badge/Case%20Study-sourald.com-0ea5e9?style=flat-square)](https://sourald.com/writing/oauth21-postgres-force-rls/) [![Interactive Demos](https://img.shields.io/badge/Live%20Demos-sourald.com%2Fdemos-6366f1?style=flat-square)](https://sourald.com/demos/)
+
+![BastionAuth verified terminal benchmark](assets/demo-terminal.svg)
+
+
 BastionAuth is a Go authorization service with S256 PKCE, MCP Client ID Metadata Documents, JWT-secured and pushed authorization requests, rich authorization requests, private-key JWT client authentication, delegated token exchange, and DPoP sender-constrained access tokens. Each deployment selects a tenant from server configuration. PostgreSQL policies enforce that tenant on every application transaction.
 
 ```mermaid
