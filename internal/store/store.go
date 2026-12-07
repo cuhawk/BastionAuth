@@ -7,11 +7,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"time"
+
+	"github.com/cuhawk/BastionAuth/internal/stepup"
 )
 
 var ErrInvalid = errors.New("invalid grant")
 
 type Credential struct {
+	stepup.Authentication
 	User, Client, Kind, Redirect, Challenge, Scope, JKT string
 	AuthorizationDetails                                string `json:",omitempty"`
 	Expires                                             time.Time
@@ -19,6 +22,7 @@ type Credential struct {
 }
 
 type AccessToken struct {
+	stepup.Authentication
 	Digest, JTI, User, Client, Audience, Scope, JKT string
 	Expires                                         time.Time
 }

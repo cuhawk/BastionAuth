@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cuhawk/BastionAuth/internal/stepup"
 	"github.com/cuhawk/BastionAuth/internal/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -149,12 +150,18 @@ func TestPostgresRLSAndRevocation(t *testing.T) {
 	}
 
 	t.Run("token lifecycle", func(t *testing.T) {
-		cred := store.Credential{User: "wave6", Client: "client", Kind: "refresh_token", Expires: time.Now().Add(time.Hour)}
+		authTime := time.Now().Add(-time.Minute).Unix()
+		auth := stepup.Authentication{ACR: "aal2", AuthTime: &authTime}
+		cred := store.Credential{Authentication: auth, User: "wave6", Client: "client", Kind: "refresh_token", Expires: time.Now().Add(time.Hour)}
 		token := store.AccessToken{Digest: "wave6-access", JTI: "wave6-jti", User: cred.User, Client: cred.Client, Audience: "inventory", JKT: "thumbprint", Expires: cred.Expires}
 		if err := p.Consent(ctx, "alpha", "wave6-refresh", cred); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.Rotate(ctx, "alpha", "wave6-refresh", "wave6-new-refresh", func(c store.Credential) (store.Credential, error) {
+			if c.ACR != auth.ACR || c.AuthTime == nil || *c.AuthTime != authTime {
+				return c, errors.New("lost authentication claims from stored credential")
+			}
+			token.Authentication = c.Authentication
 			c.Access = &token
 			return c, nil
 		}); err != nil {
@@ -166,8 +173,18 @@ func TestPostgresRLSAndRevocation(t *testing.T) {
 		if err := p.RevokeToken(ctx, "alpha", "other-client", token.Digest); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := p.LookupAccess(ctx, "alpha", token.Digest); err != nil || got.JTI != token.JTI || got.JKT != token.JKT {
+		if got, err := p.LookupAccess(ctx, "alpha", token.Digest); err != nil || got.JTI != token.JTI || got.JKT != token.JKT ||
+			got.ACR != auth.ACR || got.AuthTime == nil || *got.AuthTime != authTime {
 			t.Fatalf("active access token: %v %v", got, err)
+		}
+		legacy := token
+		legacy.Digest, legacy.JTI = "legacy-access", "legacy-jti"
+		legacy.Authentication = stepup.Authentication{}
+		if err := p.SaveAccess(ctx, "alpha", legacy); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := p.LookupAccess(ctx, "alpha", legacy.Digest); err != nil || got.ACR != "" || got.AuthTime != nil {
+			t.Fatalf("access token without authentication claims: %v %v", got, err)
 		}
 		if err := p.RevokeToken(ctx, "alpha", cred.Client, "wave6-refresh"); err != nil {
 			t.Fatal(err)

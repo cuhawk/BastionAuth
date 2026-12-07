@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cuhawk/BastionAuth/internal/exchange"
 	"github.com/cuhawk/BastionAuth/internal/store"
 )
 
@@ -21,8 +22,9 @@ func (s Server) pushAuthorization(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, "invalid_request")
 		return
 	}
+	fields := s.authorizationFields()
 	for key := range p {
-		if key != "request" && key != "client_assertion" && key != "client_assertion_type" && !slices.Contains(authorizationFields, key) {
+		if key != "request" && key != "client_assertion" && key != "client_assertion_type" && !slices.Contains(fields, key) {
 			failure(w, 400, "invalid_request")
 			return
 		}
@@ -52,6 +54,10 @@ func (s Server) pushAuthorization(w http.ResponseWriter, r *http.Request) {
 	p.Set("client_id", id)
 	if _, _, code := validateAuthorization(p, client); code != "" {
 		failure(w, 400, code)
+		return
+	}
+	if _, valid := s.authenticationRequirements(p); !valid {
+		failure(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
 	now := time.Now()
@@ -89,25 +95,25 @@ func countAuthenticationFields(p url.Values) int {
 	return count
 }
 
-func (s Server) takeAuthorization(r *http.Request, p url.Values) (url.Values, string, string, int, string) {
+func (s Server) takeAuthorization(r *http.Request, p url.Values) (url.Values, exchange.Claims, string, int, string) {
 	secret, ok := strings.CutPrefix(p.Get("request_uri"), pushedRequestPrefix)
 	if !ok || !validDigest(secret) || r.Method != http.MethodGet || len(p) != 2 || p.Get("client_id") == "" {
-		return nil, "", "", 400, "invalid_request_uri"
+		return nil, exchange.Claims{}, "", 400, "invalid_request_uri"
 	}
 	user, session, err := s.session(r)
 	if err != nil {
-		return nil, "", "", 401, "login_required"
+		return nil, exchange.Claims{}, "", 401, "login_required"
 	}
 	form, err := s.Store.TakePushedRequest(r.Context(), s.Tenant, p.Get("client_id"), store.Digest(secret))
 	if errors.Is(err, store.ErrInvalid) {
-		return nil, "", "", 400, "invalid_request_uri"
+		return nil, exchange.Claims{}, "", 400, "invalid_request_uri"
 	}
 	if err != nil {
-		return nil, "", "", 500, "server_error"
+		return nil, exchange.Claims{}, "", 500, "server_error"
 	}
 	values, err := url.ParseQuery(form)
 	if err != nil {
-		return nil, "", "", 500, "server_error"
+		return nil, exchange.Claims{}, "", 500, "server_error"
 	}
 	return values, user, session, 0, ""
 }

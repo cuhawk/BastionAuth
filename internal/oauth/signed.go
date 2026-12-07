@@ -241,12 +241,12 @@ func (s Server) requestObject(raw, id string, client Client) (url.Values, signed
 		return nil, signedIdentity{}, errSignedJWT
 	}
 	p := url.Values{}
-	for _, field := range authorizationFields {
+	for _, field := range s.authorizationFields() {
 		raw, present := claims[field]
 		if !present {
 			continue
 		}
-		if field == "authorization_details" {
+		if field == "authorization_details" || field == "max_age" {
 			p.Set(field, string(raw))
 			continue
 		}

@@ -20,6 +20,7 @@ import (
 	"github.com/cuhawk/BastionAuth/internal/dpop"
 	"github.com/cuhawk/BastionAuth/internal/exchange"
 	"github.com/cuhawk/BastionAuth/internal/oauth"
+	"github.com/cuhawk/BastionAuth/internal/stepup"
 	"github.com/cuhawk/BastionAuth/internal/store"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/jackc/pgx/v5"
@@ -33,6 +34,7 @@ type config struct {
 	Resource                                                        string
 	ResourceServers                                                 map[string][]string
 	Targets                                                         map[string][]string
+	ACRValuesSupported                                              []string
 	CIMDScopes                                                      []string
 	Sessions, Exchange                                              trust
 }
@@ -111,7 +113,7 @@ func run() error {
 		return errors.New("database role must enforce row-level security")
 	}
 	db := store.Postgres{Pool: pool}
-	s := oauth.Server{Tenant: cfg.Tenant, Origin: cfg.Origin, Audience: cfg.Audience, Resource: cfg.Resource, Clients: cfg.Clients, ResourceServers: cfg.ResourceServers, Store: db, Sessions: cfg.Sessions.verifier(), DPoP: dpop.Verifier{Store: db}, Exchange: exchange.Service{Verifier: cfg.Exchange.verifier(), Issuer: exchange.Issuer{Name: cfg.Issuer, Signer: signer}, Targets: cfg.Targets}}
+	s := oauth.Server{Tenant: cfg.Tenant, Origin: cfg.Origin, Audience: cfg.Audience, Resource: cfg.Resource, Clients: cfg.Clients, ResourceServers: cfg.ResourceServers, ACRValuesSupported: cfg.ACRValuesSupported, Store: db, Sessions: cfg.Sessions.verifier(), DPoP: dpop.Verifier{Store: db}, Exchange: exchange.Service{Verifier: cfg.Exchange.verifier(), Issuer: exchange.Issuer{Name: cfg.Issuer, Signer: signer}, Targets: cfg.Targets}}
 	if cfg.CIMDScopes != nil {
 		s.CIMD = oauth.NewCIMDResolver()
 		s.CIMDScopes = cfg.CIMDScopes
@@ -147,6 +149,13 @@ func httpsURL(raw string) (*url.URL, bool) {
 }
 
 func (c config) validate() error {
+	acrs := make(map[string]bool)
+	for _, acr := range c.ACRValuesSupported {
+		if !stepup.ValidACR(acr) || acrs[acr] {
+			return errors.New("ACRValuesSupported requires distinct ACR values")
+		}
+		acrs[acr] = true
+	}
 	for _, scope := range c.CIMDScopes {
 		if parsed, err := exchange.Scopes(scope); err != nil || len(parsed) != 1 || parsed[0] != scope {
 			return errors.New("invalid CIMD scope")

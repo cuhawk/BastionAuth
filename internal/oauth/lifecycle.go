@@ -69,6 +69,12 @@ func (s Server) introspect(w http.ResponseWriter, r *http.Request) {
 	if record.JKT != "" {
 		claims["cnf"] = map[string]string{"jkt": record.JKT}
 	}
+	if record.ACR != "" {
+		claims["acr"] = record.ACR
+	}
+	if record.AuthTime != nil {
+		claims["auth_time"] = *record.AuthTime
+	}
 	respond(w, http.StatusOK, claims)
 }
 

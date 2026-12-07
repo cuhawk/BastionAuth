@@ -64,6 +64,16 @@ Send `client_id` and either `request` or `request_uri` to `GET /oauth/authorize`
 
 Configure `PrivateKeyJWT: true` to use RFC 7523 authentication at `/oauth/token`, `/oauth/par`, `/oauth/revoke`, and `/oauth/introspect`. Set `client_assertion_type` to `urn:ietf:params:oauth:client-assertion-type:jwt-bearer` and `client_assertion` to the signed JWT. Set both `iss` and `sub` to the client ID, and set `aud` to the server issuer or the exact endpoint URL. Supply a fresh `jti` and an `exp` up to five minutes ahead. If present, `nbf` must have elapsed. Use the registered public key’s unpadded base64url RFC 7638 SHA-256 thumbprint as the assertion’s `kid`. The server computes this thumbprint from the registered key before verifying the signature. This authentication method replaces the shared secret for that client.
 
+### Step-up authentication
+
+[RFC 9470](https://www.rfc-editor.org/rfc/rfc9470.html) lets a resource request stronger or more recent user authentication. Wrap a protected route with `stepup.RequireStepUp` and pass a request verifier that checks token validity, audience, revocation, and any required proof of possession. Configure `MinACR`, an optional custom `ACRRank`, `MaxAge` in seconds, and any required `Scope`. BastionAuth resource servers can use `dpop.Verifier.VerifyAccess` in the verifier and set `DPoP: true` on the policy.
+
+A valid token with inadequate authentication receives HTTP 401 with `insufficient_user_authentication` and the applicable `acr_values` and `max_age`. A sufficiently authenticated token that lacks the required scope receives HTTP 403 with `insufficient_scope`. The client can send the advertised requirements with its next authorization request.
+
+Enable authorization-server support with `"ACRValuesSupported": ["aal1", "aal2", "aal3"]` in `config.json`. The upstream identity service supplies the achieved `acr` and integer Unix `auth_time` in its signed session. Direct, pushed, and signed authorization requests accept `acr_values` and `max_age`. BastionAuth checks them before consent and again on approval, then carries the original claims through code redemption, refresh, and active introspection. If the session cannot satisfy the request, the registered callback receives `unmet_authentication_requirements` with the original `state`. A request with `max_age=0` also gets this error because the session cookie cannot prove that the current request triggered an active login prompt.
+
+Run `go test -race -v ./internal/stepup ./internal/oauth -run 'Test(Evaluate|ChallengeSyntax|RequireStepUp|StepUp)'` to verify policy, challenge syntax, and the DPoP authorization and refresh flow.
+
 ### Metrics
 
 Scrape `GET /metrics` from the service listener and restrict its exposure at the ingress. The OpenTelemetry Prometheus exporter publishes `http_request_duration_seconds` for requests handled by the OAuth mux, with HTTP method, status code, and matched route labels. It also publishes `oauth_requests_total`, `oauth_exchange_requests_total`, and `oauth_par_requests_total` with bounded outcome labels. Token exchange and PAR are included in the aggregate OAuth counter.
@@ -75,7 +85,8 @@ Use Go 1.25+, a C compiler for the PostgreSQL parser and race detector, and Post
 ```sh
 psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f migrations/001_core.sql -f migrations/002_expiration_indexes.sql \
-  -f migrations/003_pushed_requests.sql -f migrations/004_access_tokens.sql
+  -f migrations/003_pushed_requests.sql -f migrations/004_access_tokens.sql \
+  -f migrations/005_step_up_claims.sql
 openssl genpkey -algorithm ED25519 -out signing-key.pem
 go run ./cmd/bastionauth config.json
 ```
@@ -146,4 +157,6 @@ go run ./benchmarks/run_bench.go -requests 4000 -workers 16
 
 The benchmark uses a loopback HTTP server, real token signatures, a served JWKS, unique DPoP proofs, and the in-memory replay store. Throughput and latency come from the concurrent HTTP run. Allocations per operation come from Go’s `testing.Benchmark` and include both HTTP peers. [Measured results](benchmarks/RESULTS.md)
 
-The Wave 6 loopback run completed 4,000 requests with 16 workers and zero failures. It measured 4,365.89 requests/s, with p50 at 3.041158ms, p95 at 7.327932ms, p99 at 9.386723ms, and 802 allocations per operation. The race suite passed 19 tests and 99 subtests against PostgreSQL 16.16, with 0 test skips and no data race reports.
+The Wave 6 loopback run completed 4,000 requests with 16 workers and zero failures. It measured 4,365.89 requests/s, with p50 at 3.041158ms, p95 at 7.327932ms, p99 at 9.386723ms, and 802 allocations per operation.
+
+The v1.1.0 race suite passed 23 tests and 123 subtests against PostgreSQL 16.16, with zero skips and no data race reports.

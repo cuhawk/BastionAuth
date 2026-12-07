@@ -9,9 +9,9 @@ import (
 
 func saveAccess(ctx context.Context, tx pgx.Tx, tenant string, token AccessToken, generation int64) error {
 	_, err := tx.Exec(ctx, `INSERT INTO access_tokens
-		(tenant_id,digest,jti,user_id,client_id,generation,audience,scope,jkt,expires_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		tenant, token.Digest, token.JTI, token.User, token.Client, generation, token.Audience, token.Scope, token.JKT, token.Expires)
+		(tenant_id,digest,jti,user_id,client_id,generation,audience,scope,jkt,expires_at,acr,auth_time)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),$12)`,
+		tenant, token.Digest, token.JTI, token.User, token.Client, generation, token.Audience, token.Scope, token.JKT, token.Expires, token.ACR, token.AuthTime)
 	return err
 }
 
@@ -34,9 +34,9 @@ func (p Postgres) SaveAccess(ctx context.Context, tenant string, token AccessTok
 
 func (p Postgres) LookupAccess(ctx context.Context, tenant, digest string) (token AccessToken, err error) {
 	err = p.WithTenantTx(ctx, tenant, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT jti,user_id,client_id,audience,scope,jkt,expires_at
+		return tx.QueryRow(ctx, `SELECT jti,user_id,client_id,audience,scope,jkt,expires_at,coalesce(acr,''),auth_time
 			FROM access_tokens WHERE tenant_id=$1 AND digest=$2 AND NOT revoked AND expires_at>now()`,
-			tenant, digest).Scan(&token.JTI, &token.User, &token.Client, &token.Audience, &token.Scope, &token.JKT, &token.Expires)
+			tenant, digest).Scan(&token.JTI, &token.User, &token.Client, &token.Audience, &token.Scope, &token.JKT, &token.Expires, &token.ACR, &token.AuthTime)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrInvalid

@@ -37,6 +37,7 @@ type Server struct {
 	Resource                 string
 	Clients                  map[string]Client
 	ResourceServers          map[string][]string
+	ACRValuesSupported       []string
 	CIMD                     *CIMDResolver
 	CIMDScopes               []string
 	Store                    store.Store
@@ -47,6 +48,7 @@ type Server struct {
 }
 
 func (s Server) Handler() http.Handler {
+	s.ACRValuesSupported = slices.Clone(s.ACRValuesSupported)
 	if s.requestObjects == nil {
 		s.requestObjects = newPublicHTTPSClient()
 	}
@@ -73,7 +75,7 @@ func (s Server) Handler() http.Handler {
 }
 
 func (s Server) metadata(w http.ResponseWriter, _ *http.Request) {
-	respond(w, http.StatusOK, map[string]any{
+	metadata := map[string]any{
 		"issuer":                 s.Exchange.Issuer.Name,
 		"authorization_endpoint": s.Origin + "/oauth/authorize",
 		"revocation_endpoint":    s.Origin + "/oauth/revoke",
@@ -97,7 +99,11 @@ func (s Server) metadata(w http.ResponseWriter, _ *http.Request) {
 		"require_request_uri_registration":                         true,
 		"request_object_signing_alg_values_supported":              signedAlgorithms,
 		"token_endpoint_auth_signing_alg_values_supported":         signedAlgorithms,
-	})
+	}
+	if len(s.ACRValuesSupported) > 0 {
+		metadata["acr_values_supported"] = s.ACRValuesSupported
+	}
+	respond(w, http.StatusOK, metadata)
 }
 
 func failure(w http.ResponseWriter, status int, code string) {
@@ -136,13 +142,13 @@ func parameters(w http.ResponseWriter, r *http.Request) (url.Values, bool) {
 	return p, true
 }
 
-func (s Server) session(r *http.Request) (user, token string, err error) {
+func (s Server) session(r *http.Request) (claims exchange.Claims, token string, err error) {
 	cookie, err := r.Cookie("__Host-bastion_session")
 	if err != nil {
-		return "", "", err
+		return exchange.Claims{}, "", err
 	}
 	c, err := s.Sessions.Verify(r.Context(), cookie.Value, s.Tenant)
-	return c.Subject, cookie.Value, err
+	return c, cookie.Value, err
 }
 
 var authorizationFields = []string{"client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "scope", "state", "dpop_jkt", "authorization_details"}
@@ -151,6 +157,11 @@ func consentBinding(session string, values url.Values) string {
 	fields := url.Values{}
 	for _, field := range authorizationFields {
 		fields.Set(field, values.Get(field))
+	}
+	for _, field := range stepUpFields {
+		if values.Has(field) {
+			fields.Set(field, values.Get(field))
+		}
 	}
 	if values.Has("signed_consent") {
 		fields.Set("signed_consent", values.Get("signed_consent"))
@@ -205,7 +216,8 @@ func (s Server) authorize(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, "invalid_request")
 		return
 	}
-	var user, session string
+	var session string
+	var user exchange.Claims
 	var identity signedIdentity
 	var signedConsent bool
 	switch {
@@ -241,6 +253,16 @@ func (s Server) authorize(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, code)
 		return
 	}
+	requirements, valid := s.authenticationRequirements(p)
+	if !valid {
+		failure(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if len(s.ACRValuesSupported) == 0 {
+		for _, field := range stepUpFields {
+			p.Del(field)
+		}
+	}
 	if session == "" {
 		var err error
 		user, session, err = s.session(r)
@@ -265,9 +287,21 @@ func (s Server) authorize(w http.ResponseWriter, r *http.Request) {
 		encodedDetails = string(encoded)
 		p.Set("authorization_details", encodedDetails)
 	}
+	decision := p.Get("decision")
+	if r.Method == http.MethodPost && (r.Header.Get("Origin") != s.Origin ||
+		!equal(p.Get("consent_binding"), consentBinding(session, p)) || (decision != "approve" && decision != "deny")) {
+		failure(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	now := time.Now()
+	auth := s.verifiedAuthentication(user.Authentication, now)
+	if (r.Method == http.MethodGet || decision == "approve") && !requirements.satisfied(auth, now) {
+		authorizationRedirect(w, r, p, url.Values{"error": {"unmet_authentication_requirements"}})
+		return
+	}
 	if r.Method == http.MethodGet {
 		fields := make(map[string]string)
-		for _, key := range authorizationFields {
+		for _, key := range s.authorizationFields() {
 			if p.Has(key) {
 				fields[key] = p.Get(key)
 			}
@@ -296,10 +330,6 @@ func (s Server) authorize(w http.ResponseWriter, r *http.Request) {
 		}{name, p.Get("scope"), encodedDetails, fields})
 		return
 	}
-	if r.Header.Get("Origin") != s.Origin || !equal(p.Get("consent_binding"), consentBinding(session, p)) || (p.Get("decision") != "approve" && p.Get("decision") != "deny") {
-		failure(w, 400, "invalid_request")
-		return
-	}
 	if client.RequireJAR || p.Has("signed_consent") {
 		nonce := p.Get("signed_consent")
 		if !validDigest(nonce) {
@@ -316,29 +346,19 @@ func (s Server) authorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	redirect, err := url.Parse(p.Get("redirect_uri"))
-	if err != nil {
-		failure(w, 400, "invalid_request")
-		return
-	}
 	q := url.Values{}
-	q.Set("state", p.Get("state"))
-	if p.Get("decision") == "deny" {
+	if decision == "deny" {
 		q.Set("error", "access_denied")
 	} else {
 		code := store.Secret()
-		c := store.Credential{User: user, Client: p.Get("client_id"), Kind: "authorization_code", Redirect: p.Get("redirect_uri"), Challenge: p.Get("code_challenge"), Scope: strings.Join(scopes, " "), AuthorizationDetails: encodedDetails, JKT: p.Get("dpop_jkt"), Expires: time.Now().Add(2 * time.Minute)}
+		c := store.Credential{User: user.Subject, Authentication: auth, Client: p.Get("client_id"), Kind: "authorization_code", Redirect: p.Get("redirect_uri"), Challenge: p.Get("code_challenge"), Scope: strings.Join(scopes, " "), AuthorizationDetails: encodedDetails, JKT: p.Get("dpop_jkt"), Expires: time.Now().Add(2 * time.Minute)}
 		if err := s.Store.Consent(r.Context(), s.Tenant, store.Digest(code), c); err != nil {
 			failure(w, 500, "server_error")
 			return
 		}
 		q.Set("code", code)
 	}
-	if redirect.RawQuery != "" {
-		redirect.RawQuery += "&"
-	}
-	redirect.RawQuery += q.Encode()
-	http.Redirect(w, r, redirect.String(), http.StatusSeeOther)
+	authorizationRedirect(w, r, p, q)
 }
 
 func allowed(requested, granted []string) bool {
@@ -480,9 +500,9 @@ func (s Server) token(w http.ResponseWriter, r *http.Request) {
 		}
 		expiry := time.Now().Add(lifetime).Truncate(time.Second)
 		var jti string
-		access, jti, err = s.Exchange.Issuer.MintForClient(s.Tenant, c.User, client, s.Audience, c.Scope, jkt, nil, expiry, details)
+		access, jti, err = s.Exchange.Issuer.MintForClientWithAuthentication(s.Tenant, c.User, client, s.Audience, c.Scope, jkt, nil, expiry, details, c.Authentication)
 		c.Access = &store.AccessToken{Digest: store.Digest(access), JTI: jti, User: c.User, Client: client,
-			Audience: s.Audience, Scope: c.Scope, JKT: jkt, Expires: expiry}
+			Audience: s.Audience, Scope: c.Scope, JKT: jkt, Expires: expiry, Authentication: c.Authentication}
 		return c, err
 	})
 	switch {
@@ -572,7 +592,7 @@ func (s Server) revoke(w http.ResponseWriter, r *http.Request) {
 		failure(w, 401, "login_required")
 		return
 	}
-	if err = s.RevokeGrant(r.Context(), user, p.Get("client_id")); err != nil {
+	if err = s.RevokeGrant(r.Context(), user.Subject, p.Get("client_id")); err != nil {
 		failure(w, 500, "server_error")
 		return
 	}

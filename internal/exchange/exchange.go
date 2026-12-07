@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cuhawk/BastionAuth/internal/joseutil"
+	"github.com/cuhawk/BastionAuth/internal/stepup"
 	"github.com/cuhawk/BastionAuth/internal/store"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -33,6 +34,7 @@ type Confirmation struct {
 }
 type Claims struct {
 	jwt.Claims
+	stepup.Authentication
 	AuthorizationDetails Details       `json:"authorization_details,omitempty"`
 	Tenant               string        `json:"tenant_id"`
 	Scope                string        `json:"scope"`
@@ -155,7 +157,11 @@ func (i Issuer) MintWithDetails(tenant, subject, audience, scope, jkt string, ac
 }
 
 func (i Issuer) MintForClient(tenant, subject, client, audience, scope, jkt string, act *Actor, expiry time.Time, details Details) (raw, jti string, err error) {
-	c := Claims{ClientID: client, AuthorizationDetails: details, Claims: jwt.Claims{Issuer: i.Name, Subject: subject, Audience: jwt.Audience{audience}, IssuedAt: jwt.NewNumericDate(time.Now()), Expiry: jwt.NewNumericDate(expiry), ID: store.Secret()}, Tenant: tenant, Scope: scope, Act: act}
+	return i.MintForClientWithAuthentication(tenant, subject, client, audience, scope, jkt, act, expiry, details, stepup.Authentication{})
+}
+
+func (i Issuer) MintForClientWithAuthentication(tenant, subject, client, audience, scope, jkt string, act *Actor, expiry time.Time, details Details, authentication stepup.Authentication) (raw, jti string, err error) {
+	c := Claims{Authentication: authentication, ClientID: client, AuthorizationDetails: details, Claims: jwt.Claims{Issuer: i.Name, Subject: subject, Audience: jwt.Audience{audience}, IssuedAt: jwt.NewNumericDate(time.Now()), Expiry: jwt.NewNumericDate(expiry), ID: store.Secret()}, Tenant: tenant, Scope: scope, Act: act}
 	if jkt != "" {
 		c.CNF = &Confirmation{JKT: jkt}
 	}
